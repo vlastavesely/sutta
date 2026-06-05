@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+# vim:set ts=4
+
+import argparse
+import json
+import os
+import re
+import sys
+import unicodedata
+from dataclasses import dataclass
+from typing import Dict, Iterable, Iterator, List, Tuple
+
+
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
+LANG_DIRS = {'en': os.path.join(DATA_DIR, 'en'), 'pa': os.path.join(DATA_DIR, 'pa')}
+HIGHLIGHT_START = '\033[1;31;7m'
+HIGHLIGHT_END = '\033[0m'
+KEY_START = '\033[36m'
+KEY_END = '\033[0m'
+PALI_START = '\033[93m'
+PALI_END = '\033[0m'
+ENGLISH_START = '\033[0m'
+ENGLISH_END = '\033[0m'
+
+
+@dataclass
+class IndexedText:
+	text: str
+	normalised: str
+
+
+def normalise_for_search(text: str) -> str:
+	normalised = unicodedata.normalize('NFC', text.casefold())
+	return normalised.replace('ṁ', 'ṃ')
+
+
+def iter_json_files(root: str, corpus: str | None = None) -> Iterable[str]:
+	if not os.path.isdir(root):
+		return
+	search_root = os.path.join(root, corpus) if corpus else root
+	if not os.path.isdir(search_root):
+		return
+	for dirpath, _, filenames in os.walk(search_root):
+		for filename in sorted(filenames):
+			if filename.endswith('.json'):
+				yield os.path.join(dirpath, filename)
+
+
+def load_indexed_texts(path: str) -> Dict[str, IndexedText]:
+	with open(path, 'r', encoding='utf-8') as handle:
+		payload = json.load(handle)
+	if not isinstance(payload, dict):
+		return {}
+
+	index: Dict[str, IndexedText] = {}
+	for key, value in payload.items():
+		if isinstance(value, str):
+			stripped = strip_html_tags(value)
+			index[key] = IndexedText(stripped, normalise_for_search(stripped))
+	return index
+
+
+def strip_html_tags(text: str) -> str:
+	return re.sub(r'<[^>]+>', '', text)
+
+
+def compile_term_pattern(term: str) -> re.Pattern[str]:
+	pieces = []
+	for char in unicodedata.normalize('NFC', term):
+		if char in {'ṃ', 'ṁ'}:
+			pieces.append('[ṃṁ]')
+		else:
+			pieces.append(re.escape(char))
+	return re.compile(''.join(pieces), re.IGNORECASE)
+
+
+def highlight_text(text: str, patterns: Iterable[re.Pattern[str]], base: str = '') -> str:
+	spans: List[Tuple[int, int]] = []
+	for pattern in patterns:
+		for match in pattern.finditer(text):
+			spans.append(match.span())
+	if not spans:
+		return text
+
+	spans.sort()
+	merged: List[List[int]] = []
+	for start, end in spans:
+		if not merged or start > merged[-1][1]:
+			merged.append([start, end])
+		else:
+			merged[-1][1] = max(merged[-1][1], end)
+
+	parts: List[str] = []
+	cursor = 0
+	for start, end in merged:
+		parts.append(text[cursor:start])
+		parts.append(HIGHLIGHT_START)
+		parts.append(text[start:end])
+		parts.append(HIGHLIGHT_END)
+		if base:
+			parts.append(base)
+		cursor = end
+	parts.append(text[cursor:])
+	return ''.join(parts)
+
+
+def english_path_for_pali(pali_path: str) -> str:
+	relative = os.path.relpath(pali_path, LANG_DIRS['pa'])
+	english_relative = relative.replace('_root-pli-ms.json', '_translation-en-sujato.json')
+	return os.path.join(LANG_DIRS['en'], english_relative)
+
+
+def iter_search_batches(corpus: str | None = None) -> Iterator[Dict[str, Dict[str, IndexedText]]]:
+	seen_english_paths = set()
+
+	for pali_path in iter_json_files(LANG_DIRS['pa'], corpus):
+		batch: Dict[str, Dict[str, IndexedText]] = {}
+		for key, value in load_indexed_texts(pali_path).items():
+			batch.setdefault(key, {})['pa'] = value
+
+		english_path = english_path_for_pali(pali_path)
+		if os.path.isfile(english_path):
+			seen_english_paths.add(os.path.normpath(english_path))
+			for key, value in load_indexed_texts(english_path).items():
+				batch.setdefault(key, {})['en'] = value
+
+		if batch:
+			yield batch
+
+	for english_path in iter_json_files(LANG_DIRS['en'], corpus):
+		normalised_path = os.path.normpath(english_path)
+		if normalised_path in seen_english_paths:
+			continue
+
+		batch: Dict[str, Dict[str, IndexedText]] = {}
+		for key, value in load_indexed_texts(english_path).items():
+			batch.setdefault(key, {})['en'] = value
+
+		if batch:
+			yield batch
+
+
+def matches_all_terms(entry: Dict[str, IndexedText], terms: List[str]) -> bool:
+	searchable = ' '.join(item.normalised for item in entry.values())
+	return all(term in searchable for term in terms)
+
+
+def format_group(
+	group: List[int],
+	keys: List[str],
+	batch: Dict[str, Dict[str, IndexedText]],
+	match_indices: set[int],
+	patterns: List[re.Pattern[str]],
+) -> str:
+	first_key = keys[group[0]]
+	last_key = keys[group[-1]]
+	header = f'{KEY_START}{first_key}-{last_key}{KEY_END}' if len(group) > 1 else f'{KEY_START}{first_key}{KEY_END}'
+
+	pali_lines: List[str] = []
+	en_lines: List[str] = []
+
+	for idx in group:
+		entry = batch[keys[idx]]
+		is_match = idx in match_indices
+		pa = entry.get('pa')
+		en = entry.get('en')
+		if pa is not None:
+			text = highlight_text(pa.text, patterns, base=PALI_START) if is_match else pa.text
+			pali_lines.append(f'{PALI_START}{text}{PALI_END}')
+		if en is not None:
+			text = highlight_text(en.text, patterns) if is_match else en.text
+			en_lines.append(f'{ENGLISH_START}{text}{ENGLISH_END}')
+
+	return '\n'.join([header] + pali_lines + en_lines)
+
+
+def parse_args(argv: List[str]) -> argparse.Namespace:
+	parser = argparse.ArgumentParser(
+		prog='sutta',
+		description='Search English and Pāḷi sutta segments by word.',
+	)
+	parser.add_argument(
+		'-c',
+		'--corpus',
+		help='Limit search to one corpus under data/<lang>/, e.g. an, sn, dn, mn, kn.',
+	)
+	parser.add_argument(
+		'-A',
+		'--after-context',
+		type=int,
+		default=0,
+		metavar='NUM',
+		help='Print NUM segments after each matching segment.',
+	)
+	parser.add_argument(
+		'-B',
+		'--before-context',
+		type=int,
+		default=0,
+		metavar='NUM',
+		help='Print NUM segments before each matching segment.',
+	)
+	parser.add_argument('words', nargs='+', help='Word or words to search for.')
+	return parser.parse_args(argv)
+
+
+def print_batch_matches(
+	batch: Dict[str, Dict[str, IndexedText]],
+	normalised_terms: List[str],
+	patterns: List[re.Pattern[str]],
+	before: int,
+	after: int,
+	need_separator: bool,
+) -> Tuple[bool, bool]:
+	keys = sorted(batch.keys())
+	match_indices = {i for i, k in enumerate(keys) if matches_all_terms(batch[k], normalised_terms)}
+
+	if not match_indices:
+		return False, need_separator
+
+	to_print: set[int] = set()
+	for idx in match_indices:
+		for j in range(max(0, idx - before), min(len(keys), idx + after + 1)):
+			to_print.add(j)
+
+	groups: List[List[int]] = []
+	current: List[int] = []
+	for idx in sorted(to_print):
+		if current and idx > current[-1] + 1:
+			groups.append(current)
+			current = []
+		current.append(idx)
+	groups.append(current)
+
+	for i, group in enumerate(groups):
+		if i == 0 and need_separator or i > 0:
+			print('──')
+		print(format_group(group, keys, batch, match_indices, patterns), flush=True)
+
+	return True, True
+
+
+def main(argv: List[str]) -> int:
+	args = parse_args(argv)
+	normalised_terms = [normalise_for_search(word) for word in args.words]
+	patterns = [compile_term_pattern(word) for word in args.words]
+
+	found_match = False
+	need_separator = False
+
+	for batch in iter_search_batches(args.corpus):
+		matched, need_separator = print_batch_matches(
+			batch, normalised_terms, patterns,
+			args.before_context, args.after_context,
+			need_separator,
+		)
+		if matched:
+			found_match = True
+
+	return 0 if found_match else 1
+
+
+if __name__ == '__main__':
+	sys.exit(main(sys.argv[1:]))
